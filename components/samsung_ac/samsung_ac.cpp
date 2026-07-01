@@ -118,11 +118,14 @@ namespace esphome
 
     void Samsung_AC::ack_data(uint8_t id)
     {
-        if (!send_queue_.empty())
+        // Remove the acknowledged/confirmed packet wherever it sits in the queue.
+        // (Confirmation may arrive after a newer command was already queued behind it.)
+        for (auto it = send_queue_.begin(); it != send_queue_.end(); ++it)
         {
-          auto senddata = &send_queue_.front();
-          if (senddata->id == id) {
-            send_queue_.pop_front();
+          if (it->id == id)
+          {
+            send_queue_.erase(it);
+            return;
           }
         }
     }

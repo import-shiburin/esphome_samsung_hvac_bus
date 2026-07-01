@@ -6,6 +6,7 @@
 #include "protocol_nasa.h"
 #include "debug_mqtt.h"
 #include <unordered_map>
+#include <map>
 
 esphome::samsung_ac::Packet packet_;
 
@@ -13,6 +14,26 @@ namespace esphome
 {
     namespace samsung_ac
     {
+        // --- Broadcast-based command confirmation --------------------------------
+        // This bus does not reply to our (JIGTester) control requests with directed
+        // ACKs; devices instead periodically broadcast their state as Notifications.
+        // We therefore treat the target device re-broadcasting the exact value(s) we
+        // set as the acknowledgement, and stop retransmitting once it does. A dropped
+        // command is NOT falsely confirmed, because the broadcast would still carry
+        // the old value.
+        struct PendingConfirm
+        {
+            uint8_t id;                        // NASA packetNumber of the sent command
+            uint32_t sent_ms;                  // send time, for pruning
+            std::map<uint16_t, long> expected; // messageNumber -> value we set
+        };
+
+        // address -> outstanding command awaiting read-back confirmation
+        static std::map<std::string, PendingConfirm> pending_confirm_;
+
+        // Give up on read-back after this long (must exceed sendTimeout).
+        static const uint32_t pendingConfirmTimeout = 6000;
+
         struct UndefState
         {
             int32_t last_value;
@@ -497,6 +518,16 @@ namespace esphome
 
         void NasaProtocol::protocol_update(MessageTarget *target)
         {
+            // Drop stale confirmation entries whose command already timed out.
+            const uint32_t now_ms = millis();
+            for (auto it = pending_confirm_.begin(); it != pending_confirm_.end();)
+            {
+                if (now_ms - it->second.sent_ms > pendingConfirmTimeout)
+                    it = pending_confirm_.erase(it);
+                else
+                    ++it;
+            }
+
             for (const auto &pair : outgoing_queue_)
             {
                 const std::string &address = pair.first;
@@ -591,6 +622,15 @@ namespace esphome
 
                 if (packet.messages.size() == 0)
                     continue;
+
+                // Remember what we set so this device's next state broadcast can be
+                // treated as the acknowledgement (see process_nasa_packet).
+                PendingConfirm pc;
+                pc.id = packet.command.packetNumber;
+                pc.sent_ms = now_ms;
+                for (const auto &m : packet.messages)
+                    pc.expected[(uint16_t)m.messageNumber] = m.value;
+                pending_confirm_[address] = pc;
 
                 LOG_PACKET_SEND("Publish packet", packet);
 
@@ -1061,6 +1101,27 @@ namespace esphome
             for (auto &message : packet_.messages)
             {
                 process_messageset(source, dest, message, target);
+            }
+
+            // Broadcast-based confirmation: if this device just reported the value(s)
+            // we asked it to set, treat the command as delivered and stop retrying.
+            // A dropped command won't match here (the broadcast still holds the old
+            // value), so it will still be retransmitted by the safety-net retry.
+            auto pc_it = pending_confirm_.find(source);
+            if (pc_it != pending_confirm_.end())
+            {
+                for (auto &message : packet_.messages)
+                {
+                    auto e = pc_it->second.expected.find((uint16_t)message.messageNumber);
+                    if (e != pc_it->second.expected.end() && e->second == message.value)
+                        pc_it->second.expected.erase(e);
+                }
+                if (pc_it->second.expected.empty())
+                {
+                    LOG_PACKET_SEND("Confirmed via broadcast", packet_);
+                    target->ack_data(pc_it->second.id);
+                    pending_confirm_.erase(pc_it);
+                }
             }
         }
 
