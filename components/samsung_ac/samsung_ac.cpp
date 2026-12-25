@@ -116,13 +116,22 @@ namespace esphome
       send_queue_.push_back(std::move(outData));
     }
 
+    void Samsung_AC::publish_data_once(uint8_t id, std::vector<uint8_t> &&data, std::function<void()> on_sent)
+    {
+      OutgoingData item{};
+      item.id = id;
+      item.data = std::move(data);
+      item.on_sent = std::move(on_sent);
+      send_queue_.push_back(std::move(item));
+    }
+
     void Samsung_AC::ack_data(uint8_t id)
     {
         // Remove the acknowledged/confirmed packet wherever it sits in the queue.
         // (Confirmation may arrive after a newer command was already queued behind it.)
         for (auto it = send_queue_.begin(); it != send_queue_.end(); ++it)
         {
-          if (it->id == id)
+          if (!it->on_sent && it->id == id)
           {
             send_queue_.erase(it);
             return;
@@ -209,7 +218,7 @@ namespace esphome
       auto senddata = &send_queue_.front();
 
       const uint32_t now = millis();
-      if (senddata->timeout <= now && senddata->retries >= minRetries) {
+      if (!senddata->on_sent && senddata->timeout <= now && senddata->retries >= minRetries) {
         LOGE("Packet sending timeout %d after %d retries", senddata->id, senddata->retries);
         send_queue_.pop_front();
         return true;
@@ -230,6 +239,12 @@ namespace esphome
         this->write_array(senddata->data);
         this->flush();
         this->after_write();
+        if (senddata->on_sent)
+        {
+          auto on_sent = std::move(senddata->on_sent);
+          send_queue_.pop_front();
+          on_sent();
+        }
       }
       return true;
     }
@@ -245,6 +260,12 @@ namespace esphome
     void Samsung_AC::after_write()
     {
       if (this->flow_control_pin_ != nullptr) {
+        // At 9600 baud, flush() drains the TX FIFO but the UART shift register still
+        // has up to ~1.15ms of bits in flight. Pulling DE/RE low before the last byte
+        // finishes transmitting corrupts the trailing bits on the RS-485 bus and can
+        // cause CRC errors at the receiver, eventually crashing the outdoor unit.
+        // 3ms is a safe margin (≈ 2.5 byte-times at 9600 baud) with negligible bus impact.
+        delayMicroseconds(3000);
         LOGD("switching flow_control_pin to read");
         this->flow_control_pin_->digital_write(false);
       }

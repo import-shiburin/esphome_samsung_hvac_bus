@@ -81,15 +81,22 @@ namespace esphome
             ENUM_in_fan_mode_real = 0x4007,
 
             ENUM_in_louver_hl_swing = 0x4011,
+            ENUM_in_display_light = 0x4016,
             ENUM_in_louver_lr_swing = 0x407e,
+
+            NASA_FILTER_CLEAN = 0x4025,
 
             ENUM_in_state_humidity_percent = 0x4038,
 
             ENUM_in_alt_mode = 0x4060,
+            ENUM_in_wired_controller_sleep = 0x4048, // Sleep as set by the wired controller; the unit then sets 0x4060 = 1
             ENUM_in_water_heater_power = 0x4065,
             ENUM_in_water_heater_mode = 0x4066,
 
             ENUM_in_operation_automatic_cleaning = 0x4111,
+            ENUM_in_silence_mode = 0x4046, // ENUM_IN_SILENCE / NASA_CONTROL_SILENCE
+            ENUM_in_state_thermo = 0x4028,  // ENUM_IN_STATE_THERMO: 1 while the unit demands heating/cooling
+            ENUM_in_state_defrost = 0x402e, // ENUM_IN_STATE_DEFROST_MODE
 
             VAR_in_temp_target_f = 0x4201,
             VAR_in_temp_room_f = 0x4204,
@@ -258,8 +265,22 @@ namespace esphome
 
             void publish_request(MessageTarget *target, const std::string &address, ProtocolRequest &request) override;
             void protocol_update(MessageTarget *target) override;
+            void enable_display_light(const std::string &address) override;
+            void refresh_display_light(const std::string &address) override;
+            bool process_display_packet(MessageTarget *target, Packet &packet);
 
         protected:
+            enum class DisplayPhase { Idle, ReadDue, ReadQueued, Reading, CommandQueued, CommandSent };
+            struct DisplayState
+            {
+                DisplayPhase phase = DisplayPhase::ReadDue;
+                uint8_t packet_number = 0;
+                uint32_t sent_at = 0;
+                optional<bool> power;
+                bool refresh_pending = false;
+            };
+            std::map<std::string, DisplayState> displays_;
+            void update_displays(MessageTarget *target);
             std::map<std::string, ProtocolRequest> outgoing_queue_; // std::string address -> ProtocolRequest
         };
 

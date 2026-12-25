@@ -2,6 +2,8 @@
 
 #include <cstdint>
 #include <set>
+#include <functional>
+#include <utility>
 #include "esphome/core/optional.h"
 #include "util.h"
 
@@ -35,6 +37,18 @@ namespace esphome
             Heat = 4,
         };
 
+        // What the unit is doing, reported as the climate hvac_action
+        enum class Action
+        {
+            Off,
+            Heating,
+            Cooling,
+            Drying,
+            Fan,
+            Idle,
+            Defrosting,
+        };
+
         enum class WaterHeaterMode
         {
             Unknown = -1,
@@ -58,6 +72,16 @@ namespace esphome
         typedef std::string AltModeName;
         typedef uint8_t AltMode;
 
+        // A preset that a unit reports without a protocol value of its own (Non-NASA units, Cmd23).
+        // The device maps it to the value configured for that preset in YAML.
+        enum class ReportedPreset : uint8_t
+        {
+            None = 0,
+            Quiet = 1,
+            Fast = 2,
+            WindFree = 3,
+        };
+
         struct AltModeDesc
         {
             AltModeName name;
@@ -77,10 +101,21 @@ namespace esphome
         public:
             virtual uint32_t get_miliseconds() = 0;
             virtual void publish_data(uint8_t id, std::vector<uint8_t> &&data) = 0;
+            // One transmission, with the deadline started only after actual UART delivery.
+            virtual void publish_data_once(uint8_t id, std::vector<uint8_t> &&data, std::function<void()> on_sent)
+            {
+                publish_data(id, std::move(data));
+                on_sent();
+            }
+            virtual void set_display_light(const std::string &address, optional<bool> value) {}
             virtual void ack_data(uint8_t id) = 0;
             virtual void register_address(const std::string address) = 0;
             virtual void set_power(const std::string address, bool value) = 0;
             virtual void set_automatic_cleaning(const std::string address, bool value) = 0;
+            virtual void set_silence_mode(const std::string address, bool value) = 0;
+            virtual void set_thermo_state(const std::string address, bool value) = 0;
+            virtual void set_defrost_state(const std::string address, bool value) = 0;
+            virtual void set_operation_mode_real(const std::string address, int value) = 0;
             virtual void set_water_heater_power(const std::string address, bool value) = 0;
             virtual void set_room_temperature(const std::string address, float value) = 0;
             virtual void set_target_temperature(const std::string address, float value) = 0;
@@ -93,6 +128,7 @@ namespace esphome
             virtual void set_water_heater_mode(const std::string address, WaterHeaterMode waterheatermode) = 0;
             virtual void set_fanmode(const std::string address, FanMode fanmode) = 0;
             virtual void set_altmode(const std::string address, AltMode altmode) = 0;
+            virtual void set_reported_preset(const std::string address, ReportedPreset preset) = 0;
             virtual void set_swing_vertical(const std::string address, bool vertical) = 0;
             virtual void set_swing_horizontal(const std::string address, bool horizontal) = 0;
             virtual void set_custom_sensor(const std::string address, uint16_t message_number, float value) = 0;
@@ -110,6 +146,9 @@ namespace esphome
         public:
             optional<bool> power;
             optional<bool> automatic_cleaning;
+            optional<bool> display_light;
+            optional<bool> silence_mode;
+            optional<bool> filter_reset;
             optional<bool> water_heater_power;
             optional<Mode> mode;
             optional<WaterHeaterMode> waterheatermode;
@@ -119,6 +158,7 @@ namespace esphome
             optional<FanMode> fan_mode;
             optional<SwingMode> swing_mode;
             optional<AltMode> alt_mode;
+            optional<bool> sleep_wired_controller;
         };
 
         class Protocol
@@ -126,6 +166,8 @@ namespace esphome
         public:
             virtual void publish_request(MessageTarget *target, const std::string &address, ProtocolRequest &request) = 0;
             virtual void protocol_update(MessageTarget *target) = 0;
+            virtual void enable_display_light(const std::string &address) {}
+            virtual void refresh_display_light(const std::string &address) {}
         };
 
         enum class ProtocolProcessing
@@ -142,6 +184,10 @@ namespace esphome
         Protocol *get_protocol(const std::string &address);
 
         bool is_nasa_address(const std::string &address);
+
+        // thermo: 0x4028, defrost: 0x402E, mode_real: 0x4002 (11 auto cool, 12 auto dry, 13 auto fan, 14 auto heat)
+        Action calc_action(bool power, Mode mode, optional<bool> thermo, optional<bool> defrost,
+                           optional<int> mode_real, bool defrosting_action);
 
         enum class AddressType
         {

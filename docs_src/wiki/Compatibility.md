@@ -6,9 +6,9 @@ The ESPHome Samsung HVAC component supports Samsung units that communicate using
 
 ### Automatic Model Checker
 
-To identify the protocol used by your Samsung AC unit (NASA, NonNASA, or Other), please use our [Samsung AC Model Checker](http://git.samsung-hvac.aran.net.tr/model-checker/).
+To identify the protocol used by your Samsung AC unit (NASA, NonNASA, or Other), please use our [Samsung AC Model Checker](https://docs.samsung-hvac.aran.net.tr/wiki/model-checker/).
 
-[![Model Checker](https://github.com/user-attachments/assets/8b237bb5-ebbd-492a-921a-f46f6315fe5e)](http://git.samsung-hvac.aran.net.tr/model-checker/)
+[![Model Checker](https://github.com/user-attachments/assets/8b237bb5-ebbd-492a-921a-f46f6315fe5e)](https://docs.samsung-hvac.aran.net.tr/wiki/model-checker/)
 
 ## Confirmed Working Models
 
@@ -29,6 +29,9 @@ The following Samsung units have been confirmed to work with the NASA protocol:
 - AR07TXFCAWKNEU
 - AR12TSFABWKNCV
 - AR12TSFACWKX
+- AC071TNHDKG
+- AM040BXMDEH/EU (DVM S Eco HP outdoor) with AM056NN1DEHEU and AM022NN1PEHEU 1-way cassettes and an AM022TNVDKH/EU NeoForte wall unit
+- AE120MXTPEH (EHS TDM Plus outdoor) with AE260TNWTEH ClimateHub (DHW + underfloor heating) and AE028TNXDEH, AE036TNXDEH and AE056TNXDEH wall units
 
 ### NonNASA Protocol
 
@@ -36,6 +39,7 @@ The following Samsung units have been confirmed to work with the NonNASA protoco
 
 - RJ100F5HXBA
 - AJ050NCJ2EG
+- AJ080RCJ4EG (multi-split outdoor) with four AR09RXWXCWKNEU wall units
 
 ### Non-Compatible Models
 

@@ -3,6 +3,8 @@ import esphome.config_validation as cv
 from esphome.components import (
     uart,
     sensor,
+    binary_sensor,
+    button,
     switch,
     select,
     number,
@@ -29,6 +31,7 @@ from esphome.const import (
     CONF_FILTERS,
     CONF_FLOW_CONTROL_PIN,
     ENTITY_CATEGORY_DIAGNOSTIC,
+    DEVICE_CLASS_PROBLEM,
 )
 from esphome.core import CORE, Lambda
 from esphome.cpp_helpers import gpio_pin_expression
@@ -36,7 +39,7 @@ from esphome import pins
 
 CODEOWNERS = ["matthias882", "lanwin", "omerfaruk-aran"]
 DEPENDENCIES = ["uart"]
-AUTO_LOAD = ["sensor", "switch", "select", "number", "climate", "text_sensor"]
+AUTO_LOAD = ["sensor", "binary_sensor", "button", "switch", "select", "number", "climate", "text_sensor"]
 MULTI_CONF = False
 
 CONF_SAMSUNG_AC_ID = "samsung_ac_id"
@@ -44,7 +47,11 @@ CONF_SAMSUNG_AC_ID = "samsung_ac_id"
 samsung_ac = cg.esphome_ns.namespace("samsung_ac")
 Samsung_AC = samsung_ac.class_("Samsung_AC", cg.PollingComponent, uart.UARTDevice)
 Samsung_AC_Device = samsung_ac.class_("Samsung_AC_Device")
+Samsung_AC_Button = samsung_ac.class_("Samsung_AC_Button", button.Button)
 Samsung_AC_Switch = samsung_ac.class_("Samsung_AC_Switch", switch.Switch)
+Samsung_AC_Display_Light_Switch = samsung_ac.class_(
+    "Samsung_AC_Display_Light_Switch", switch.Switch
+)
 Samsung_AC_Mode_Select = samsung_ac.class_("Samsung_AC_Mode_Select", select.Select)
 Samsung_AC_Water_Heater_Mode_Select = samsung_ac.class_(
     "Samsung_AC_Water_Heater_Mode_Select", select.Select
@@ -77,6 +84,10 @@ CONF_DEVICE_WATER_TEMPERATURE = "water_temperature"
 CONF_DEVICE_WATER_TARGET_TEMPERATURE = "water_target_temperature"
 CONF_DEVICE_POWER = "power"
 CONF_DEVICE_AUTOMATIC_CLEANING = "automatic_cleaning"
+CONF_DEVICE_SILENCE_MODE = "silence_mode"
+CONF_DEVICE_DISPLAY_LIGHT = "display_light"
+CONF_DISPLAY_STATE_VALID = "state_valid"
+CONF_DISPLAY_REFRESH = "refresh"
 CONF_DEVICE_WATER_HEATER_POWER = "water_heater_power"
 CONF_DEVICE_MODE = "mode"
 CONF_DEVICE_WATER_HEATER_MODE = "water_heater_mode"
@@ -85,6 +96,7 @@ CONF_DEVICE_ROOM_HUMIDITY = "room_humidity"
 CONF_DEVICE_CUSTOM = "custom_sensor"
 CONF_DEVICE_CUSTOM_MESSAGE = "message"
 CONF_DEVICE_CUSTOM_RAW_FILTERS = "raw_filters"
+CONF_DEVICE_CUSTOM_TYPE = "type"
 CONF_DEVICE_ERROR_CODE = "error_code"
 CONF_DEVICE_OUT_CONTROL_WATTMETER_ALL_UNIT_ACCUM = "outdoor_instantaneous_power"
 CONF_DEVICE_OUT_CONTROL_WATTMETER_1W_1MIN_SUM = "outdoor_cumulative_energy"
@@ -93,22 +105,49 @@ CONF_DEVICE_OUT_SENSOR_VOLTAGE = "outdoor_voltage"
 CONF_MAP_AUTO_TO_HEAT_COOL = "map_auto_to_heat_cool"
 CONF_DEBUG_LOG_MESSAGES_ON_CHANGE = "debug_log_messages_on_change"
 CONF_NON_NASA_TX_DELAY_MS = "non_nasa_tx_delay_ms"
+CONF_DEVICE_FILTER_RESET = "filter_reset"
+CONF_DEVICE_FILTER_WARNING = "filter_warning"
+CONF_DEVICE_DEFROSTING = "defrosting"
+
+# Named binary sensors backed by a NASA message (NASA only)
+NASA_BINARY_SENSORS = {
+    CONF_DEVICE_FILTER_WARNING: 0x4027,  # NASA_FILTER_WARNING, cleared by filter_reset (0x4025)
+    CONF_DEVICE_DEFROSTING: 0x402E,  # ENUM_IN_STATE_DEFROST_MODE
+}
 
 CONF_CAPABILITIES = "capabilities"
 CONF_CAPABILITIES_FAN_MODES = "fan_modes"
 CONF_CAPABILITIES_HORIZONTAL_SWING = "horizontal_swing"
 CONF_CAPABILITIES_VERTICAL_SWING = "vertical_swing"
+CONF_CAPABILITIES_TURBO_MODE = "turbo_mode"
+CONF_CAPABILITIES_FAN_MODE_MEDIUM = "fan_mode_medium"
+CONF_CAPABILITIES_HVAC_ACTION = "hvac_action"
+CONF_CAPABILITIES_DEFROSTING_ACTION = "defrosting_action"
 
 CONF_PRESETS = "presets"
 CONF_PRESET_NAME = "name"
 CONF_PRESET_ENABLED = "enabled"
 CONF_PRESET_VALUE = "value"
+CONF_PRESET_WIRED_CONTROLLER = "wired_controller"
 
 CONF_DEVICE_OUT_OPERATION_ODU_MODE_TEXT = "outdoor_operation_odu_mode"
 CONF_DEVICE_OUT_OPERATION_HEATCOOL_TEXT = "outdoor_operation_heatcool"
 
 
+def validate_wired_controller_sleep(conf):
+    # The wired controller Sleep always makes the unit report 0x4060 = 1
+    if conf.get(CONF_PRESET_WIRED_CONTROLLER, False) and conf[CONF_PRESET_VALUE] != 1:
+        raise cv.Invalid(
+            f"'{CONF_PRESET_VALUE}' must be 1 when '{CONF_PRESET_WIRED_CONTROLLER}' is enabled"
+        )
+    return conf
+
+
 def preset_entry(name: str, value: int, displayName: str):
+    extra = {}
+    if name == "sleep":
+        # NASA only: set Sleep through 0x4048, like the wired controller does
+        extra[cv.Optional(CONF_PRESET_WIRED_CONTROLLER, default=False)] = cv.boolean
     return (
         cv.Optional(name, default=False),
         cv.Any(
@@ -118,7 +157,9 @@ def preset_entry(name: str, value: int, displayName: str):
                     cv.Optional(CONF_PRESET_ENABLED, default=False): cv.boolean,
                     cv.Optional(CONF_PRESET_NAME, default=displayName): cv.string,
                     cv.Optional(CONF_PRESET_VALUE, default=value): cv.int_,
-                }
+                    **extra,
+                },
+                validate_wired_controller_sleep,
             ),
         ),
     )
@@ -133,11 +174,22 @@ PRESETS = {
     "windfree": {"value": 9, "displayName": "WindFree"},
 }
 
+ReportedPreset = samsung_ac.enum("ReportedPreset", is_class=True)
+REPORTED_PRESETS = {
+    "quiet": ReportedPreset.Quiet,
+    "fast": ReportedPreset.Fast,
+    "windfree": ReportedPreset.WindFree,
+}
+
 CAPABILITIES_SCHEMA = cv.Schema(
     {
         cv.Optional(CONF_CAPABILITIES_FAN_MODES, default=True): cv.boolean,
         cv.Optional(CONF_CAPABILITIES_HORIZONTAL_SWING, default=False): cv.boolean,
         cv.Optional(CONF_CAPABILITIES_VERTICAL_SWING, default=False): cv.boolean,
+        cv.Optional(CONF_CAPABILITIES_TURBO_MODE, default=True): cv.boolean,
+        cv.Optional(CONF_CAPABILITIES_FAN_MODE_MEDIUM, default=False): cv.boolean,
+        cv.Optional(CONF_CAPABILITIES_HVAC_ACTION, default=False): cv.boolean,
+        cv.Optional(CONF_CAPABILITIES_DEFROSTING_ACTION, default=False): cv.boolean,
         cv.Optional(CONF_PRESETS): cv.Schema(
             dict(
                 [
@@ -151,12 +203,30 @@ CAPABILITIES_SCHEMA = cv.Schema(
     }
 )
 
-CUSTOM_SENSOR_SCHEMA = sensor.sensor_schema().extend(
+CUSTOM_NUMERIC_SENSOR_SCHEMA = sensor.sensor_schema().extend(
     {
         cv.Required(CONF_DEVICE_CUSTOM_MESSAGE): cv.hex_int,
+        cv.Optional(CONF_DEVICE_CUSTOM_TYPE, default="sensor"): cv.one_of(
+            "sensor",
+            lower=True,
+        ),
     }
 )
 
+CUSTOM_BINARY_SENSOR_SCHEMA = binary_sensor.binary_sensor_schema().extend(
+    {
+        cv.Required(CONF_DEVICE_CUSTOM_MESSAGE): cv.hex_int,
+        cv.Required(CONF_DEVICE_CUSTOM_TYPE): cv.one_of(
+            "binary",
+            lower=True,
+        ),
+    }
+)
+
+CUSTOM_SENSOR_SCHEMA = cv.Any(
+    CUSTOM_NUMERIC_SENSOR_SCHEMA,
+    CUSTOM_BINARY_SENSOR_SCHEMA,
+)
 
 def custom_sensor_schema(
     message: int,
@@ -221,6 +291,23 @@ def error_code_sensor_schema(message: int):
     )
 
 
+def validate_device(config):
+    if CONF_DEVICE_DISPLAY_LIGHT in config:
+        import re
+
+        if not re.fullmatch(r"20\.[0-9a-fA-F]{2}\.[0-9a-fA-F]{2}", config[CONF_DEVICE_ADDRESS]):
+            raise cv.Invalid("display_light is only supported for NASA indoor devices (20.cc.aa)")
+        config[CONF_DEVICE_ADDRESS] = config[CONF_DEVICE_ADDRESS].lower()
+    if CONF_DEVICE_FILTER_RESET in config and len(config[CONF_DEVICE_ADDRESS]) == 2:
+        raise cv.Invalid("filter_reset is only supported for NASA devices")
+    if CONF_DEVICE_SILENCE_MODE in config and len(config[CONF_DEVICE_ADDRESS]) == 2:
+        raise cv.Invalid("silence_mode is only supported for NASA devices")
+    for key in NASA_BINARY_SENSORS:
+        if key in config and len(config[CONF_DEVICE_ADDRESS]) == 2:
+            raise cv.Invalid(f"{key} is only supported for NASA devices")
+    return config
+
+
 DEVICE_SCHEMA = cv.Schema(
     {
         cv.GenerateID(CONF_DEVICE_ID): cv.declare_id(Samsung_AC_Device),
@@ -260,6 +347,37 @@ DEVICE_SCHEMA = cv.Schema(
         ),
         cv.Optional(CONF_DEVICE_AUTOMATIC_CLEANING): switch.switch_schema(
             Samsung_AC_Switch, icon="mdi:broom"
+        ),
+        cv.Optional(CONF_DEVICE_SILENCE_MODE): switch.switch_schema(
+            Samsung_AC_Switch, icon="mdi:volume-off"
+        ),
+        cv.Optional(CONF_DEVICE_DISPLAY_LIGHT): switch.switch_schema(
+            Samsung_AC_Display_Light_Switch,
+            block_inverted=True,
+            default_restore_mode="DISABLED",
+            icon="mdi:lightbulb-outline",
+        ).extend(
+            {
+                cv.Optional(CONF_DISPLAY_STATE_VALID): binary_sensor.binary_sensor_schema(
+                    icon="mdi:check-network-outline",
+                    entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+                ),
+                cv.Optional(CONF_DISPLAY_REFRESH): button.button_schema(
+                    Samsung_AC_Button, icon="mdi:refresh"
+                ),
+            }
+        ),
+        cv.Optional(CONF_DEVICE_FILTER_WARNING): binary_sensor.binary_sensor_schema(
+            device_class=DEVICE_CLASS_PROBLEM,
+            icon="mdi:air-filter",
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        ),
+        cv.Optional(CONF_DEVICE_DEFROSTING): binary_sensor.binary_sensor_schema(
+            icon="mdi:snowflake-melt",
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        ),
+        cv.Optional(CONF_DEVICE_FILTER_RESET): button.button_schema(
+            Samsung_AC_Button, icon="mdi:air-filter"
         ),
         cv.Optional(CONF_DEVICE_WATER_HEATER_POWER): switch.switch_schema(
             Samsung_AC_Switch
@@ -337,6 +455,7 @@ DEVICE_SCHEMA = cv.Schema(
         ),
     }
 )
+DEVICE_SCHEMA = cv.All(DEVICE_SCHEMA, validate_device)
 
 CUSTOM_SENSOR_KEYS = [
     CONF_DEVICE_WATER_TEMPERATURE,
@@ -409,6 +528,30 @@ async def to_code(config):
             )
         )
 
+        cg.add(
+            var_dev.set_supports_turbo_mode(
+                capabilities.get(CONF_CAPABILITIES_TURBO_MODE, True)
+            )
+        )
+
+        cg.add(
+            var_dev.set_fan_mode_medium(
+                capabilities.get(CONF_CAPABILITIES_FAN_MODE_MEDIUM, False)
+            )
+        )
+
+        cg.add(
+            var_dev.set_hvac_action(
+                capabilities.get(CONF_CAPABILITIES_HVAC_ACTION, False)
+            )
+        )
+
+        cg.add(
+            var_dev.set_defrosting_action(
+                capabilities.get(CONF_CAPABILITIES_DEFROSTING_ACTION, False)
+            )
+        )
+
         if CONF_CAPABILITIES_VERTICAL_SWING in capabilities:
             cg.add(
                 var_dev.set_supports_vertical_swing(
@@ -424,34 +567,41 @@ async def to_code(config):
             )
 
         none_added = False
+        custom_presets = []
         presets = capabilities.get(CONF_PRESETS, {})
 
         for preset, preset_info in PRESETS.items():
             preset_conf = presets.get(preset, None)
 
             if isinstance(preset_conf, bool) and preset_conf:
-                if not none_added:
-                    none_added = True
-                    cg.add(var_dev.add_alt_mode("None", 0))
-
-                cg.add(
-                    var_dev.add_alt_mode(
-                        preset_info["displayName"], preset_info["value"]
-                    )
-                )
+                preset_name = preset_info["displayName"]
+                preset_value = preset_info["value"]
             elif isinstance(preset_conf, dict) and preset_conf.get(
                 CONF_PRESET_ENABLED, False
             ):
-                if not none_added:
-                    none_added = True
-                    cg.add(var_dev.add_alt_mode("None", 0))
+                preset_name = preset_conf.get(CONF_PRESET_NAME, preset_info["displayName"])
+                preset_value = preset_conf.get(CONF_PRESET_VALUE, preset_info["value"])
+            else:
+                continue
 
+            if not none_added:
+                none_added = True
+                cg.add(var_dev.add_alt_mode("None", 0))
+            cg.add(var_dev.add_alt_mode(preset_name, preset_value))
+            if preset in REPORTED_PRESETS:
+                # Non-NASA units report these presets without a value of their own
                 cg.add(
-                    var_dev.add_alt_mode(
-                        preset_conf.get(CONF_PRESET_NAME, preset_info["displayName"]),
-                        preset_conf.get(CONF_PRESET_VALUE, preset_info["value"]),
+                    var_dev.set_reported_preset_value(
+                        REPORTED_PRESETS[preset], preset_value
                     )
                 )
+            if isinstance(preset_conf, dict) and preset_conf.get(
+                CONF_PRESET_WIRED_CONTROLLER, False
+            ):
+                cg.add(var_dev.set_sleep_wired_controller(preset_value))
+            # Match C++ standard presets without folding non-ASCII custom names.
+            if not preset_name.isascii() or preset_name.upper() not in climate.CLIMATE_PRESETS:
+                custom_presets.append(preset_name)
 
         #        if CONF_CAPABILITIES in device and CONF_ALT_MODES in device[CONF_CAPABILITIES]:
         #            cg.add(var_dev.add_alt_mode("None", 0))
@@ -463,11 +613,30 @@ async def to_code(config):
         #                cg.add(var_dev.add_alt_mode(alt[CONF_ALT_MODE_NAME], alt[CONF_ALT_MODE_VALUE]))
 
         # Mapping of config keys to their corresponding methods and types
+        if CONF_DEVICE_DISPLAY_LIGHT in device:
+            display_conf = device[CONF_DEVICE_DISPLAY_LIGHT]
+            display = await switch.new_switch(display_conf)
+            if CONF_DISPLAY_STATE_VALID in display_conf:
+                valid = await binary_sensor.new_binary_sensor(display_conf[CONF_DISPLAY_STATE_VALID])
+                cg.add(display.set_state_valid_sensor(valid))
+            cg.add(var_dev.set_display_light_switch(display))
+            if CONF_DISPLAY_REFRESH in display_conf:
+                refresh = await button.new_button(display_conf[CONF_DISPLAY_REFRESH])
+                cg.add(var_dev.set_display_light_refresh_button(refresh))
+
         device_actions = {
             CONF_DEVICE_POWER: (switch.new_switch, var_dev.set_power_switch),
             CONF_DEVICE_AUTOMATIC_CLEANING: (
                 switch.new_switch,
                 var_dev.set_automatic_cleaning_switch,
+            ),
+            CONF_DEVICE_SILENCE_MODE: (
+                switch.new_switch,
+                var_dev.set_silence_mode_switch,
+            ),
+            CONF_DEVICE_FILTER_RESET: (
+                button.new_button,
+                var_dev.set_filter_reset_button,
             ),
             CONF_DEVICE_WATER_HEATER_POWER: (
                 switch.new_switch,
@@ -572,8 +741,18 @@ async def to_code(config):
         if CONF_DEVICE_CLIMATE in device:
             conf = device[CONF_DEVICE_CLIMATE]
             var_cli = cg.new_Pvariable(conf[CONF_ID])
-            await climate.register_climate(var_cli, conf)
             cg.add(var_dev.set_climate(var_cli))
+
+            # Configure once before registration/discovery. Generated string literals
+            # keep the entity's custom mode pointers valid for its entire lifetime.
+            custom_fan_modes = []
+            if capabilities.get(CONF_CAPABILITIES_FAN_MODES, True) and capabilities.get(
+                CONF_CAPABILITIES_TURBO_MODE, True
+            ):
+                custom_fan_modes.append("Turbo")
+            cg.add(var_cli.set_supported_custom_fan_modes(custom_fan_modes))
+            cg.add(var_cli.set_supported_custom_presets(custom_presets))
+            await climate.register_climate(var_cli, conf)
 
             # Optional UI mapping: expose Samsung Auto as HA Heat/Cool
             cg.add(
@@ -582,14 +761,29 @@ async def to_code(config):
                 )
             )
 
+        for key, message in NASA_BINARY_SENSORS.items():
+            if key in device:
+                sens = await binary_sensor.new_binary_sensor(device[key])
+                cg.add(var_dev.add_custom_binary_sensor(message, sens))
+
         if CONF_DEVICE_CUSTOM in device:
             for cust_sens in device[CONF_DEVICE_CUSTOM]:
-                sens = await sensor.new_sensor(cust_sens)
-                cg.add(
-                    var_dev.add_custom_sensor(
-                        cust_sens[CONF_DEVICE_CUSTOM_MESSAGE], sens
+                custom_type = cust_sens.get(CONF_DEVICE_CUSTOM_TYPE, "sensor")
+
+                if custom_type == "binary":
+                    sens = await binary_sensor.new_binary_sensor(cust_sens)
+                    cg.add(
+                        var_dev.add_custom_binary_sensor(
+                            cust_sens[CONF_DEVICE_CUSTOM_MESSAGE], sens
+                        )
                     )
-                )
+                else:
+                    sens = await sensor.new_sensor(cust_sens)
+                    cg.add(
+                        var_dev.add_custom_sensor(
+                            cust_sens[CONF_DEVICE_CUSTOM_MESSAGE], sens
+                        )
+                    )
 
         for key in CUSTOM_SENSOR_KEYS:
             if key in device:
@@ -608,23 +802,40 @@ async def to_code(config):
 
         cg.add(var.register_device(var_dev))
 
-    # If debug MQTT is enabled on ESP32, we need ESP-IDF's built-in mqtt component.
-    # ESPHome may exclude it by default to reduce compile time, so re-enable it only when needed.
+    # If debug MQTT is enabled on ESP32, we need ESP-IDF's mqtt component.
+    # Up to ESP-IDF 5 it is built in, but ESPHome may exclude it by default to reduce compile time,
+    # so re-enable it only when needed. ESP-IDF 6 moved it to an external component.
     if CORE.is_esp32 and config[CONF_DEBUG_MQTT_HOST]:
         cg.add_define("SAMSUNG_AC_DEBUG_MQTT")
         try:
-            from esphome.components.esp32 import include_builtin_idf_component
+            from esphome.components.esp32 import idf_version
 
-            include_builtin_idf_component("mqtt")
+            mqtt_is_external = idf_version() >= cv.Version(6, 0, 0)
         except Exception:
+            mqtt_is_external = False
+
+        if mqtt_is_external:
+            from esphome.components.esp32 import add_idf_component
+
+            add_idf_component(name="espressif/mqtt", ref="1.0.0")
+            # esp-mqtt links esp_tls even for plain MQTT
+            from esphome.components.esp32 import request_tls
+
+            request_tls()
+        else:
             try:
-                from esphome.components.esp32 import include_idf_component
+                from esphome.components.esp32 import include_builtin_idf_component
 
-                include_idf_component("mqtt")
+                include_builtin_idf_component("mqtt")
             except Exception:
-                from esphome.components.esp32 import add_idf_component
+                try:
+                    from esphome.components.esp32 import include_idf_component
 
-                add_idf_component("mqtt")
+                    include_idf_component("mqtt")
+                except Exception:
+                    from esphome.components.esp32 import add_idf_component
+
+                    add_idf_component("mqtt")
 
     cg.add(
         var.set_debug_mqtt(

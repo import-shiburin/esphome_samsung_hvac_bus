@@ -1,12 +1,16 @@
 #pragma once
 
 #include <cstdint>
+#include "esphome/core/macros.h"
+#include "esphome/core/version.h"
 #include <set>
 #include <optional>
 #include <algorithm>
 #include "esphome/core/helpers.h"
+#include "esphome/components/button/button.h"
 #include "esphome/components/switch/switch.h"
 #include "esphome/components/sensor/sensor.h"
+#include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/text_sensor/text_sensor.h"
 #include "esphome/components/select/select.h"
 #include "esphome/components/number/number.h"
@@ -29,6 +33,8 @@ namespace esphome
       void control(const climate::ClimateCall &call);
       void apply_fanmode_from_device(FanMode value);
       void apply_altmode_from_device(const AltModeDesc &mode);
+      // The unit repeats its state every few seconds: only publish when something changed
+      void publish_state_if_changed();
 
       void set_map_auto_to_heat_cool(bool value) { map_auto_to_heat_cool_ = value; }
       bool get_map_auto_to_heat_cool() const { return map_auto_to_heat_cool_; }
@@ -38,6 +44,20 @@ namespace esphome
     protected:
       void set_alt_mode_by_name(ProtocolRequest &request, const AltModeName &name);
       bool map_auto_to_heat_cool_{false};
+
+      struct PublishedState
+      {
+        climate::ClimateMode mode;
+        climate::ClimateAction action;
+        float current_temperature;
+        float target_temperature;
+        optional<climate::ClimateFanMode> fan_mode;
+        std::string custom_fan_mode;
+        optional<climate::ClimatePreset> preset;
+        std::string custom_preset;
+        climate::ClimateSwingMode swing_mode;
+      };
+      optional<PublishedState> published_;
     };
 
     class Samsung_AC_Number : public number::Number
@@ -95,6 +115,48 @@ namespace esphome
       }
     };
 
+    class Samsung_AC_Display_Light_Switch : public switch_::Switch
+    {
+    public:
+      std::function<void(bool)> write_state_;
+      binary_sensor::BinarySensor *state_valid{nullptr};
+
+      // Use a standard toggle; state_valid indicates whether its displayed value is confirmed.
+      bool assumed_state() override { return false; }
+      void set_state_valid_sensor(binary_sensor::BinarySensor *sensor) { state_valid = sensor; }
+      void update_state(optional<bool> value)
+      {
+        state_confirmed_ = value.has_value();
+        if (value.has_value())
+          publish_state(value.value());
+        // A state callback may have issued a new command and invalidated this snapshot.
+        if (state_valid != nullptr)
+          state_valid->publish_state(state_confirmed_);
+      }
+
+    protected:
+      bool state_confirmed_{false};
+      void write_state(bool value) override
+      {
+        // Only a matched Read response may publish the switch state.
+        update_state({});
+        write_state_(value);
+      }
+    };
+
+    class Samsung_AC_Button : public button::Button
+    {
+    public:
+      std::function<void()> press_action_;
+
+    protected:
+      void press_action() override
+      {
+        if (press_action_)
+          press_action_();
+      }
+    };
+
     struct Samsung_AC_Sensor
     {
       uint16_t message_number;
@@ -136,18 +198,22 @@ namespace esphome
       Samsung_AC_Number *target_water_temperature{nullptr};
       Samsung_AC_Switch *power{nullptr};
       Samsung_AC_Switch *automatic_cleaning{nullptr};
+      Samsung_AC_Display_Light_Switch *display_light{nullptr};
+      Samsung_AC_Switch *silence_mode{nullptr};
+      Samsung_AC_Button *filter_reset{nullptr};
       Samsung_AC_Switch *water_heater_power{nullptr};
       Samsung_AC_Mode_Select *mode{nullptr};
       Samsung_AC_Water_Heater_Mode_Select *waterheatermode{nullptr};
       Samsung_AC_Climate *climate{nullptr};
       std::map<uint16_t, sensor::Sensor *> custom_sensor_map;
+      std::map<uint16_t, binary_sensor::BinarySensor *> custom_binary_sensor_map;
       float room_temperature_offset{0};
 
       template <typename SwingType>
       void update_swing(SwingType &swing_variable, uint8_t mask, bool value)
       {
         swing_variable = combine(swing_variable, mask, value);
-        climate->publish_state();
+        climate->publish_state_if_changed();
       }
 
       void update_sensor_state(sensor::Sensor *target_sensor, float value)
@@ -211,6 +277,12 @@ namespace esphome
         {
           it->second->publish_state(value);
         }
+
+        auto binary_it = custom_binary_sensor_map.find(message_number);
+        if (binary_it != custom_binary_sensor_map.end())
+        {
+          binary_it->second->publish_state(value != 0);
+        }
       }
 
       void set_room_temperature_sensor(sensor::Sensor *sensor)
@@ -225,13 +297,18 @@ namespace esphome
         if (climate != nullptr)
         {
           climate->current_temperature = value + room_temperature_offset;
-          climate->publish_state();
+          climate->publish_state_if_changed();
         }
       }
 
       void add_custom_sensor(int message_number, sensor::Sensor *sensor)
       {
         custom_sensor_map[(uint16_t)message_number] = sensor;
+      }
+
+      void add_custom_binary_sensor(int message_number, binary_sensor::BinarySensor *sensor)
+      {
+        custom_binary_sensor_map[(uint16_t)message_number] = sensor;
       }
 
       void set_power_switch(Samsung_AC_Switch *switch_)
@@ -245,6 +322,32 @@ namespace esphome
         };
       }
 
+      void set_display_light_switch(Samsung_AC_Display_Light_Switch *switch_)
+      {
+        display_light = switch_;
+        protocol->enable_display_light(address);
+        display_light->write_state_ = [this](bool value)
+        {
+          ProtocolRequest request;
+          request.display_light = value;
+          publish_request(request);
+        };
+      }
+
+      void set_display_light_refresh_button(Samsung_AC_Button *button)
+      {
+        button->press_action_ = [this]()
+        {
+          protocol->refresh_display_light(address);
+        };
+      }
+
+      void update_display_light(optional<bool> value)
+      {
+        if (display_light != nullptr)
+          display_light->update_state(value);
+      }
+
       void set_automatic_cleaning_switch(Samsung_AC_Switch *switch_)
       {
         automatic_cleaning = switch_;
@@ -252,6 +355,28 @@ namespace esphome
         {
           ProtocolRequest request;
           request.automatic_cleaning = value;
+          publish_request(request);
+        };
+      }
+
+      void set_silence_mode_switch(Samsung_AC_Switch *switch_)
+      {
+        silence_mode = switch_;
+        silence_mode->write_state_ = [this](bool value)
+        {
+          ProtocolRequest request;
+          request.silence_mode = value;
+          publish_request(request);
+        };
+      }
+
+      void set_filter_reset_button(Samsung_AC_Button *button)
+      {
+        filter_reset = button;
+        filter_reset->press_action_ = [this]()
+        {
+          ProtocolRequest request;
+          request.filter_reset = true;
           publish_request(request);
         };
       }
@@ -336,7 +461,7 @@ namespace esphome
         if (climate != nullptr)
         {
           climate->target_temperature = value;
-          climate->publish_state();
+          climate->publish_state_if_changed();
         }
       }
 
@@ -358,6 +483,33 @@ namespace esphome
       optional<Mode> _cur_mode;
       optional<WaterHeaterMode> _cur_water_heater_mode;
 
+      void update_thermo_state(bool value)
+      {
+        if (_cur_thermo.has_value() && _cur_thermo.value() == value)
+          return;
+        _cur_thermo = value;
+        if (climate != nullptr)
+          calc_and_publish_mode();
+      }
+
+      void update_defrost_state(bool value)
+      {
+        if (_cur_defrost.has_value() && _cur_defrost.value() == value)
+          return;
+        _cur_defrost = value;
+        if (climate != nullptr)
+          calc_and_publish_mode();
+      }
+
+      void update_operation_mode_real(int value)
+      {
+        if (_cur_mode_real.has_value() && _cur_mode_real.value() == value)
+          return;
+        _cur_mode_real = value;
+        if (climate != nullptr)
+          calc_and_publish_mode();
+      }
+
       void update_power(bool value)
       {
         _cur_power = value;
@@ -365,6 +517,12 @@ namespace esphome
           power->publish_state(value);
         if (climate != nullptr)
           calc_and_publish_mode();
+      }
+
+      void update_silence_mode(bool value)
+      {
+        if (silence_mode != nullptr)
+          silence_mode->publish_state(value);
       }
 
       void update_automatic_cleaning(bool value)
@@ -404,12 +562,15 @@ namespace esphome
         if (climate != nullptr)
         {
           climate->apply_fanmode_from_device(value);
-          climate->publish_state();
+          climate->publish_state_if_changed();
         }
       }
 
       void update_altmode(AltMode value)
       {
+        cur_alt_mode_ = value;
+        if (is_sleep_wired_controller(value))
+          wired_sleep_unconfirmed_ = false;
         if (climate != nullptr)
         {
           auto supported = get_supported_alt_modes();
@@ -423,8 +584,41 @@ namespace esphome
 
           climate->apply_altmode_from_device(*mode);
 
-          climate->publish_state();
+          climate->publish_state_if_changed();
         }
+      }
+
+      // A preset reported by name instead of by protocol value (Non-NASA units). It is shown with
+      // the value this device has configured for that preset. A preset that is not enabled for
+      // this device is shown as no preset, and no warning is logged for it.
+      void update_reported_preset(ReportedPreset preset)
+      {
+        AltMode value = 0;
+        if (preset != ReportedPreset::None)
+        {
+          const optional<AltMode> &configured = reported_preset_values_[static_cast<uint8_t>(preset)];
+          if (configured.has_value())
+          {
+            value = configured.value();
+          }
+          else if (!not_enabled_preset_logged_.has_value() || not_enabled_preset_logged_.value() != preset)
+          {
+            not_enabled_preset_logged_ = preset;
+            ESP_LOGD(TAG, "Unit reports preset %d, which is not enabled for this device", static_cast<int>(preset));
+          }
+        }
+        if (alt_modes.empty())
+        {
+          // No presets configured: nothing to show
+          cur_alt_mode_ = value;
+          return;
+        }
+        update_altmode(value);
+      }
+
+      void set_reported_preset_value(ReportedPreset preset, AltMode value)
+      {
+        reported_preset_values_[static_cast<uint8_t>(preset)] = value;
       }
 
       void update_swing_vertical(bool value)
@@ -453,6 +647,16 @@ namespace esphome
         return supports_fan_modes_;
       }
 
+      bool supports_turbo_mode()
+      {
+        return supports_turbo_mode_;
+      }
+
+      bool fan_mode_medium()
+      {
+        return fan_mode_medium_;
+      }
+
       bool supports_horizontal_swing()
       {
         return supports_horizontal_swing_;
@@ -468,6 +672,26 @@ namespace esphome
         supports_fan_modes_ = value;
       }
 
+      void set_supports_turbo_mode(bool value)
+      {
+        supports_turbo_mode_ = value;
+      }
+
+      void set_hvac_action(bool value)
+      {
+        hvac_action_ = value;
+      }
+
+      void set_defrosting_action(bool value)
+      {
+        defrosting_action_ = value;
+      }
+
+      void set_fan_mode_medium(bool value)
+      {
+        fan_mode_medium_ = value;
+      }
+
       void set_supports_horizontal_swing(bool value)
       {
         supports_horizontal_swing_ = value;
@@ -477,6 +701,24 @@ namespace esphome
       {
         supports_vertical_swing_ = value;
       }
+
+      // Sleep through the wired controller message (0x4048), so the controller shows its Sleep icon (NASA only)
+      void set_sleep_wired_controller(AltMode value) { sleep_wired_controller_ = value; }
+
+      bool is_sleep_wired_controller(AltMode value)
+      {
+        return sleep_wired_controller_.has_value() && sleep_wired_controller_.value() == value &&
+               is_nasa_address(address);
+      }
+
+      // True while the unit is in Sleep, or a wired Sleep was sent and the unit has not reported it yet
+      bool in_sleep_wired_controller()
+      {
+        return wired_sleep_unconfirmed_ ||
+               (cur_alt_mode_.has_value() && is_sleep_wired_controller(cur_alt_mode_.value()));
+      }
+
+      void set_wired_sleep_unconfirmed(bool value) { wired_sleep_unconfirmed_ = value; }
 
       void add_alt_mode(const AltModeName &name, AltMode value)
       {
@@ -677,11 +919,20 @@ namespace esphome
 
     protected:
       bool supports_fan_modes_{true};
+      bool supports_turbo_mode_{true};
+      bool fan_mode_medium_{false};
+      bool hvac_action_{false};
+      bool defrosting_action_{false};
       bool map_auto_to_heat_cool_{false};
 
       bool supports_horizontal_swing_{false};
       bool supports_vertical_swing_{false};
       std::vector<AltModeDesc> alt_modes;
+      optional<AltMode> reported_preset_values_[4];
+      optional<ReportedPreset> not_enabled_preset_logged_;
+      optional<AltMode> sleep_wired_controller_;
+      optional<AltMode> cur_alt_mode_;
+      bool wired_sleep_unconfirmed_{false};
 
       Protocol *protocol{nullptr};
       MessageTarget *target{nullptr};
@@ -712,7 +963,50 @@ namespace esphome
           }
         }
 
-        climate->publish_state();
+        if (supports_action())
+          climate->action = calc_action();
+
+        climate->publish_state_if_changed();
+      }
+
+    public:
+      // hvac_action is opt-in and only reported for NASA units, which send the thermo state (0x4028)
+      bool supports_action()
+      {
+        return hvac_action_ && is_nasa_address(address);
+      }
+
+    protected:
+      optional<bool> _cur_thermo;
+      optional<bool> _cur_defrost;
+      optional<int> _cur_mode_real;
+
+      climate::ClimateAction calc_action()
+      {
+        switch (samsung_ac::calc_action(_cur_power.value(), _cur_mode.value(), _cur_thermo, _cur_defrost,
+                                        _cur_mode_real, defrosting_action_))
+        {
+        case Action::Heating:
+          return climate::CLIMATE_ACTION_HEATING;
+        case Action::Cooling:
+          return climate::CLIMATE_ACTION_COOLING;
+        case Action::Drying:
+          return climate::CLIMATE_ACTION_DRYING;
+        case Action::Fan:
+          return climate::CLIMATE_ACTION_FAN;
+        case Action::Idle:
+          return climate::CLIMATE_ACTION_IDLE;
+        case Action::Defrosting:
+#if ESPHOME_VERSION_CODE >= VERSION_CODE(2026, 3, 0)
+          return climate::CLIMATE_ACTION_DEFROSTING;
+#else
+          // CLIMATE_ACTION_DEFROSTING was added in ESPHome 2026.3.0; report idle like defrosting_action: false
+          return climate::CLIMATE_ACTION_IDLE;
+#endif
+        case Action::Off:
+        default:
+          return climate::CLIMATE_ACTION_OFF;
+        }
       }
     };
   } // namespace samsung_ac

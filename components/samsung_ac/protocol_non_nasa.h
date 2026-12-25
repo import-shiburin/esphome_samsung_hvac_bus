@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <list>
 #include <vector>
+#include <map>
 #include <optional>
 #include "protocol.h"
 #include "util.h"
@@ -17,7 +18,8 @@ namespace esphome
             Low = 2,
             Medium = 4,
             High = 5,
-            Fresh = 6
+            Fresh = 6,
+            Turbo = 7
         };
 
         enum class NonNasaMode : uint8_t
@@ -68,6 +70,24 @@ namespace esphome
             NonNasaWindDirection wind_direction = NonNasaWindDirection::Stop;
 
             bool power = false;
+
+            std::string to_string();
+        };
+
+        struct NonNasaCommand2F // from indoor unit
+        {
+            float room_temp = 0; // degrees Celsius, resolution 0.1
+            float pipe_in = 0;
+            float pipe_out = 0;
+
+            std::string to_string();
+        };
+
+        struct NonNasaCommand23 // from indoor unit
+        {
+            bool windfree = false; // WindFree is active
+            bool quiet = false;    // Quiet (the Comfort option of the remote sets it too)
+            bool fast = false;     // Fast
 
             std::string to_string();
         };
@@ -163,6 +183,8 @@ namespace esphome
         enum class NonNasaCommand : uint8_t
         {
             Cmd20 = 0x20,
+            Cmd23 = 0x23,
+            Cmd2F = 0x2f,
             Cmd54 = 0x54,
             Cmd8D = 0x8d,
             CmdC0 = 0xc0,
@@ -188,6 +210,8 @@ namespace esphome
             union
             {
                 NonNasaCommand20 command20;
+                NonNasaCommand23 command23;
+                NonNasaCommand2F command2F;
                 NonNasaCommandRaw command54; // Control message ack
                 NonNasaCommand8D command8D;
                 NonNasaCommandC0 commandC0;
@@ -247,6 +271,9 @@ namespace esphome
 
             void publish_request(MessageTarget *target, const std::string &address, ProtocolRequest &request) override;
             void protocol_update(MessageTarget *target) override;
+
+        protected:
+            std::map<std::string, ProtocolRequest> outgoing_queue_; // std::string address -> ProtocolRequest
         };
     } // namespace samsung_ac
 } // namespace esphome

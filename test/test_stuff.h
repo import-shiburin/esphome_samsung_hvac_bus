@@ -21,11 +21,14 @@ public:
     }
 
     std::string last_publish_data;
+    std::vector<std::string> all_publish_data;
     void publish_data(uint8_t id, std::vector<uint8_t> &&data) override
     {
         last_publish_data = bytes_to_hex(data);
+        all_publish_data.push_back(last_publish_data);
         cout << "> publish_data " << last_publish_data << endl;
     }
+
 
     void ack_data(uint8_t id) override
     {
@@ -50,6 +53,22 @@ public:
 
     std::string last_set_automatic_cleaning_address;
     bool last_set_automatic_cleaning_value;
+    void set_thermo_state(const std::string address, bool value) override
+    {
+        cout << "> " << address << " set_thermo_state=" << to_string(value) << endl;
+    }
+    void set_defrost_state(const std::string address, bool value) override
+    {
+        cout << "> " << address << " set_defrost_state=" << to_string(value) << endl;
+    }
+    void set_operation_mode_real(const std::string address, int value) override
+    {
+        cout << "> " << address << " set_operation_mode_real=" << to_string(value) << endl;
+    }
+    void set_silence_mode(const std::string address, bool value) override
+    {
+        cout << "> " << address << " set_silence_mode=" << to_string(value) << endl;
+    }
     void set_automatic_cleaning(const std::string address, bool value) override
     {
         cout << "> " << address << " set_automatic_cleaning=" << to_string(value) << endl;
@@ -165,6 +184,15 @@ public:
         last_set_altmode_value = altmode;
     }
 
+    std::string last_set_reported_preset_address;
+    ReportedPreset last_set_reported_preset_value;
+    void set_reported_preset(const std::string address, ReportedPreset preset) override
+    {
+        cout << "> " << address << " set_reported_preset=" << to_string((int)preset) << endl;
+        last_set_reported_preset_address = address;
+        last_set_reported_preset_value = preset;
+    }
+
     std::string last_set_swing_vertical_address;
     bool last_set_swing_vertical_value;
     void set_swing_vertical(const std::string address, bool vertical) override
@@ -226,24 +254,6 @@ public:
             last_set_outdoor_cumulative_energy_value = value;
         }
 
-    std::string last_set_outdoor_operation_odu_mode_address;
-    int last_set_outdoor_operation_odu_mode_value;
-    void set_outdoor_operation_odu_mode_text_sensor(const std::string &address, int value) override
-        {
-            cout << "> " << address << " set_outdoor_operation_odu_mode=" << to_string(value) << endl;
-            last_set_outdoor_operation_odu_mode_address = address;
-            last_set_outdoor_operation_odu_mode_value = value;
-        }
-
-    std::string last_set_outdoor_operation_heatcool_address;
-    int last_set_outdoor_operation_heatcool_value;
-    void set_outdoor_operation_heatcool_text_sensor(const std::string &address, int value) override
-        {
-            cout << "> " << address << " set_outdoor_operation_heatcool=" << to_string(value) << endl;
-            last_set_outdoor_operation_heatcool_address = address;
-            last_set_outdoor_operation_heatcool_value = value;
-        }
-
     std::string last_set_indoor_eva_in_temperature_address;
     float last_set_indoor_eva_in_temperature_value;
     void set_indoor_eva_in_temperature(const std::string address, float value) override
@@ -269,6 +279,24 @@ public:
         cout << "> " << address << " set_error_code=" << to_string(error_code) << endl;
         last_set_error_code_address = address;
         last_set_error_code_value = error_code;
+    }
+
+    std::string last_set_outdoor_operation_odu_mode_text_sensor_address;
+    int last_set_outdoor_operation_odu_mode_text_sensor_value;
+    void set_outdoor_operation_odu_mode_text_sensor(const std::string &address, int value) override
+    {
+        cout << "> " << address << " set_outdoor_operation_odu_mode_text_sensor=" << to_string(value) << endl;
+        last_set_outdoor_operation_odu_mode_text_sensor_address = address;
+        last_set_outdoor_operation_odu_mode_text_sensor_value = value;
+    }
+
+    std::string last_set_outdoor_operation_heatcool_text_sensor_address;
+    int last_set_outdoor_operation_heatcool_text_sensor_value;
+    void set_outdoor_operation_heatcool_text_sensor(const std::string &address, int value) override
+    {
+        cout << "> " << address << " set_outdoor_operation_heatcool_text_sensor=" << to_string(value) << endl;
+        last_set_outdoor_operation_heatcool_text_sensor_address = address;
+        last_set_outdoor_operation_heatcool_text_sensor_value = value;
     }
 
         void assert_only_address(const std::string address)

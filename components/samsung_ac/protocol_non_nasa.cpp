@@ -1,7 +1,10 @@
 #include <queue>
+#include <algorithm>
+#include <array>
 #include <map>
 #include <cmath>
 #include <string>
+#include <inttypes.h>
 #include "esphome/core/hal.h"
 #include "util.h"
 #include "log.h"
@@ -25,6 +28,30 @@ namespace esphome
         static bool pending_control_tx_ = false;
         static uint32_t pending_control_tx_due_ms_ = 0;
 
+        void send_register_controller(MessageTarget *target);
+
+        // Registration rate-limiting: shared by initial registration and the wake-up path.
+        // Both paths must respect the same 10-second minimum interval to avoid spamming
+        // the RS-485 bus with D1 registration packets, which overwhelms the outdoor unit
+        // and forces it to require a hard power-cycle reset.
+        static uint32_t last_reg_attempt_ms_ = 0;
+        constexpr uint32_t REG_MIN_INTERVAL_MS = 10000;
+
+        // Rate-limited wrapper around send_register_controller().
+        // Returns true if a packet was actually sent, false if still within the quiet period.
+        // last_reg_attempt_ms_ == 0 means "never sent"; the first attempt is always allowed
+        // through immediately. Subsequent attempts are rate-limited to REG_MIN_INTERVAL_MS.
+        static bool try_send_register_controller(MessageTarget *target)
+        {
+            const uint32_t now = millis();
+            if (last_reg_attempt_ms_ != 0 &&
+                now - last_reg_attempt_ms_ < REG_MIN_INTERVAL_MS)
+                return false;
+            last_reg_attempt_ms_ = now;
+            send_register_controller(target);
+            return true;
+        }
+
         // Track cumulative energy calculation per device address
         // Note: Energy tracker persists across device reconnections. This is intentional to maintain
         // cumulative energy across device restarts. The tracker is keyed by device address, so if
@@ -40,6 +67,54 @@ namespace esphome
         };
 
         std::map<std::string, CumulativeEnergyTracker> cumulative_energy_trackers_;
+
+        // When each indoor unit last sent a valid room, pipe in and pipe out temperature in Cmd2F.
+        // While such a value is fresh it is the one published (0.1 degree) and Cmd20 (whole degrees)
+        // leaves it alone, so the values don't jump between both. A value that Cmd2F has not renewed
+        // for CMD2F_TIMEOUT_MS comes from Cmd20 again. The units seen so far send Cmd2F every 14 s.
+        struct Cmd2FSeen
+        {
+            uint32_t at[3] = {0, 0, 0};
+            bool seen[3] = {false, false, false};
+        };
+        enum Cmd2FValue
+        {
+            CMD2F_ROOM = 0,
+            CMD2F_PIPE_IN = 1,
+            CMD2F_PIPE_OUT = 2
+        };
+        const uint32_t CMD2F_TIMEOUT_MS = 60000;
+        // Outside this range a Cmd2F value is not a temperature (fe0c, -50.0, marks a missing sensor
+        // in other messages of this protocol) and is not published.
+        const float CMD2F_MIN_TEMP = -40.0f;
+        const float CMD2F_MAX_TEMP = 100.0f;
+        std::map<std::string, Cmd2FSeen> cmd2f_seen_;
+
+        static bool cmd2f_valid(float temp)
+        {
+            return temp >= CMD2F_MIN_TEMP && temp <= CMD2F_MAX_TEMP;
+        }
+
+        // True while Cmd2F of this unit keeps that value up to date (unsigned difference: safe across
+        // the millis() wraparound)
+        static bool cmd2f_fresh(const std::string &address, Cmd2FValue value, uint32_t now)
+        {
+            auto it = cmd2f_seen_.find(address);
+            return it != cmd2f_seen_.end() && it->second.seen[value] &&
+                   (uint32_t)(now - it->second.at[value]) < CMD2F_TIMEOUT_MS;
+        }
+
+        // Preset of each indoor unit as last reported in Cmd23, and when. Cmd20 repeats it, so that a
+        // preset selected in Home Assistant (which cannot be set over the bus) is replaced by the real
+        // one again. A report older than CMD23_TIMEOUT_MS no longer counts: the unit then shows no
+        // preset. The units seen so far send Cmd23 every 14 s.
+        struct ReportedPresetSeen
+        {
+            ReportedPreset preset = ReportedPreset::None;
+            uint32_t at = 0;
+        };
+        const uint32_t CMD23_TIMEOUT_MS = 60000;
+        std::map<std::string, ReportedPresetSeen> last_reported_presets_;
 
         // Energy calculation constants
         // MIN_DELTA_MS: Minimum time delta between energy updates (100ms)
@@ -98,7 +173,7 @@ namespace esphome
             {
                 if (debug_log_messages)
                 {
-                    LOGW("Cmd8D: Large time delta detected (%u ms, ~%.1f hours), capping to 1 hour", delta_ms, delta_ms / 3600000.0f);
+                    LOGW("Cmd8D: Large time delta detected (%" PRIu32 " ms, ~%.1f hours), capping to 1 hour", delta_ms, delta_ms / 3600000.0f);
                 }
                 delta_ms = MAX_DELTA_MS; // Cap to 1 hour
             }
@@ -121,6 +196,133 @@ namespace esphome
             return true; // Energy was calculated and tracker was updated
         }
         std::list<NonNasaRequestQueueItem> nonnasa_requests;
+
+        // Control fields carried by both B0 requests and Cmd20 status messages.
+        enum NonNasaControlField : uint8_t
+        {
+            CONTROL_FIELD_TARGET_TEMP = 1,
+            CONTROL_FIELD_FANSPEED = 2,
+            CONTROL_FIELD_MODE = 4,
+            CONTROL_FIELD_POWER = 8,
+            CONTROL_FIELD_WIND_DIRECTION = 16,
+            CONTROL_FIELD_ALL = 31
+        };
+
+        static uint8_t command20_changed_fields(const NonNasaCommand20 &a, const NonNasaCommand20 &b)
+        {
+            uint8_t changed = 0;
+            if (a.target_temp.unit != b.target_temp.unit || a.target_temp.temperature != b.target_temp.temperature)
+                changed |= CONTROL_FIELD_TARGET_TEMP;
+            if (a.fanspeed != b.fanspeed)
+                changed |= CONTROL_FIELD_FANSPEED;
+            if (a.mode != b.mode)
+                changed |= CONTROL_FIELD_MODE;
+            if (a.power != b.power)
+                changed |= CONTROL_FIELD_POWER;
+            if (a.wind_direction != b.wind_direction)
+                changed |= CONTROL_FIELD_WIND_DIRECTION;
+            return changed;
+        }
+
+        static uint8_t request_matching_fields(const NonNasaRequest &request, const NonNasaCommand20 &command20)
+        {
+            uint8_t matching = 0;
+            if (request.target_temp.unit == command20.target_temp.unit && request.target_temp.temperature == command20.target_temp.temperature)
+                matching |= CONTROL_FIELD_TARGET_TEMP;
+            if (request.fanspeed == command20.fanspeed)
+                matching |= CONTROL_FIELD_FANSPEED;
+            if (request.mode == command20.mode)
+                matching |= CONTROL_FIELD_MODE;
+            if (request.power == command20.power)
+                matching |= CONTROL_FIELD_POWER;
+            if (request.wind_direction == command20.wind_direction)
+                matching |= CONTROL_FIELD_WIND_DIRECTION;
+            return matching;
+        }
+
+        // Requests confirmed by a Cmd54 control acknowledgement that the indoor unit hasn't fully
+        // reported in a Cmd20 yet. Used as the base for follow-up commands, so a command arriving in that
+        // window (up to one Cmd20 interval) doesn't revert the acknowledged change with stale Cmd20 values.
+        // Tracked per field: once Cmd20 shows a field changing from the state it reported when the request
+        // was acknowledged (the change being applied, the unit reporting it differently, or another
+        // controller changing it), Cmd20 is up to date for that field and is used for it instead. Fields
+        // Cmd20 hasn't changed yet (e.g. an intermediate state) keep the acknowledged value.
+        struct NonNasaAcknowledgedRequest
+        {
+            NonNasaRequest request;
+            uint32_t time;
+            bool has_status_at_ack;
+            NonNasaCommand20 status_at_ack;
+            uint8_t cmd20_fields; // fields for which Cmd20 is up to date again
+        };
+        static std::map<std::string, NonNasaAcknowledgedRequest> acknowledged_requests_;
+        static const uint32_t ACKNOWLEDGED_REQUEST_TIMEOUT_MS = 5000;
+
+        // Most recent Cmd20 per address (last_command20s_ isn't updated while a request is pending).
+        static std::map<std::string, NonNasaCommand20> latest_command20s_;
+
+        // Data bytes 4-11 of control messages recently sent to each address. Cmd54 echoes these, so an
+        // acknowledgement that matches one of them, but not the request awaiting acknowledgement, is a
+        // delayed or duplicate acknowledgement for an earlier message.
+        typedef std::array<uint8_t, 8> NonNasaControlPayload;
+        struct NonNasaSentPayload
+        {
+            NonNasaControlPayload data;
+            uint32_t time;
+        };
+        static std::map<std::string, std::vector<NonNasaSentPayload>> recent_sent_payloads_;
+        static const uint32_t RECENT_SENT_PAYLOAD_MS = 15000;
+        static const size_t RECENT_SENT_PAYLOAD_MAX = 8;
+
+        static NonNasaControlPayload request_payload(const NonNasaRequest &request)
+        {
+            NonNasaRequest copy = request;
+            auto data = copy.encode();
+            NonNasaControlPayload payload;
+            std::copy(data.begin() + 4, data.begin() + 12, payload.begin());
+            return payload;
+        }
+
+        static void forget_old_sent_payloads(std::vector<NonNasaSentPayload> &sent, uint32_t now)
+        {
+            sent.erase(std::remove_if(sent.begin(), sent.end(), [&](const NonNasaSentPayload &p)
+                                      { return now - p.time > RECENT_SENT_PAYLOAD_MS; }),
+                       sent.end());
+        }
+
+        static void remember_sent_payload(const std::string &address, const NonNasaControlPayload &payload, uint32_t now)
+        {
+            auto &sent = recent_sent_payloads_[address];
+            forget_old_sent_payloads(sent, now);
+            sent.push_back({payload, now});
+            if (sent.size() > RECENT_SENT_PAYLOAD_MAX)
+                sent.erase(sent.begin());
+        }
+
+        static bool recently_sent(const std::string &address, const NonNasaControlPayload &payload, uint32_t now)
+        {
+            auto it = recent_sent_payloads_.find(address);
+            if (it == recent_sent_payloads_.end())
+                return false;
+            forget_old_sent_payloads(it->second, now);
+            for (const auto &p : it->second)
+            {
+                if (p.data == payload)
+                    return true;
+            }
+            return false;
+        }
+
+        static bool request_matches_command20(const NonNasaRequest &request, const NonNasaCommand20 &command20)
+        {
+            return request.target_temp.unit == command20.target_temp.unit &&
+                   request.target_temp.temperature == command20.target_temp.temperature &&
+                   request.fanspeed == command20.fanspeed &&
+                   request.mode == command20.mode &&
+                   request.power == command20.power &&
+                   request.wind_direction == command20.wind_direction;
+        }
+
         bool controller_registered = false;
         bool indoor_unit_awake = true;
 
@@ -217,6 +419,24 @@ namespace esphome
             return str;
         }
 
+        std::string NonNasaCommand2F::to_string()
+        {
+            std::string str;
+            str += "room_temp:" + std::to_string(room_temp) + "; ";
+            str += "pipe_in:" + std::to_string(pipe_in) + "; ";
+            str += "pipe_out:" + std::to_string(pipe_out);
+            return str;
+        }
+
+        std::string NonNasaCommand23::to_string()
+        {
+            std::string str;
+            str += "windfree:" + std::to_string(windfree ? 1 : 0) + "; ";
+            str += "quiet:" + std::to_string(quiet ? 1 : 0) + "; ";
+            str += "fast:" + std::to_string(fast ? 1 : 0);
+            return str;
+        }
+
         std::string NonNasaCommandC0::to_string()
         {
             std::string str;
@@ -297,6 +517,16 @@ namespace esphome
             case NonNasaCommand::Cmd20:
             {
                 str += "command20:{" + command20.to_string() + "}";
+                break;
+            }
+            case NonNasaCommand::Cmd2F:
+            {
+                str += "command2F:{" + command2F.to_string() + "}";
+                break;
+            }
+            case NonNasaCommand::Cmd23:
+            {
+                str += "command23:{" + command23.to_string() + "}";
                 break;
             }
             case NonNasaCommand::CmdC0:
@@ -394,6 +624,24 @@ namespace esphome
                 if (command20.wind_direction == (NonNasaWindDirection)0)
                     command20.wind_direction = NonNasaWindDirection::Stop;
 
+                return {DecodeResultType::Processed, 14};
+
+            case NonNasaCommand::Cmd2F:
+                // Inferred from logs of AR09RXWXCWKNEU units: signed 16 bit values in 0.1 degrees
+                // Celsius. Bytes 6-7, 8-9 and 10-11 follow the room, pipe in and pipe out
+                // temperatures of Cmd20. Bytes 4-5 are the target the unit itself works with (the
+                // set temperature plus an offset while heating) and are not used.
+                command2F.room_temp = (float)(int16_t)((data[6] << 8) | data[7]) / 10;
+                command2F.pipe_in = (float)(int16_t)((data[8] << 8) | data[9]) / 10;
+                command2F.pipe_out = (float)(int16_t)((data[10] << 8) | data[11]) / 10;
+                return {DecodeResultType::Processed, 14};
+
+            case NonNasaCommand::Cmd23:
+                // Inferred from logs of AR09RXWXCWKNEU units while the options were switched with the
+                // remote. The bits follow the remote within about 10 seconds.
+                command23.windfree = data[4] & 0b00010000;
+                command23.quiet = data[4] & 0b00100000;
+                command23.fast = (data[4] & 0b00000011) == 0b00000011;
                 return {DecodeResultType::Processed, 14};
 
             case NonNasaCommand::CmdC0:
@@ -514,6 +762,8 @@ namespace esphome
             case NonNasaFanspeed::Fresh:
             case NonNasaFanspeed::High:
                 return 160;
+            case NonNasaFanspeed::Turbo:
+                return 224;
             default:
                 return 0; // Auto
             }
@@ -637,6 +887,8 @@ namespace esphome
                 return NonNasaFanspeed::Medium;
             case FanMode::Low:
                 return NonNasaFanspeed::Low;
+            case FanMode::Turbo:
+                return NonNasaFanspeed::Turbo;
             case FanMode::Auto:
             default:
                 return NonNasaFanspeed::Auto;
@@ -645,48 +897,35 @@ namespace esphome
 
         void NonNasaProtocol::publish_request(MessageTarget *target, const std::string &address, ProtocolRequest &request)
         {
-            auto req = NonNasaRequest::create(address);
+            // Merge into a single pending request per address (same approach as NasaProtocol).
+            // Home Assistant scenes send one call per attribute in quick succession; queueing each
+            // as its own full-state B0 frame let them overwrite one another.
+            ProtocolRequest &queued = outgoing_queue_[address];
 
             if (request.mode)
             {
                 request.power = true; // ensure system turns on when mode is set
-                req.mode = mode_to_nonnasa_mode(request.mode.value());
+                queued.mode = request.mode;
             }
 
             if (request.power)
-                req.power = request.power.value();
+                queued.power = request.power;
 
             if (request.target_temp)
-                req.target_temp.set_from_celsius(request.target_temp.value());
+                queued.target_temp = request.target_temp;
 
             if (request.fan_mode)
-                req.fanspeed = fanmode_to_nonnasa_fanspeed(request.fan_mode.value());
+                queued.fan_mode = request.fan_mode;
 
             if (request.alt_mode)
             {
-                LOGW("change altmode is currently not implemented");
+                // Read only: no control message is known that sets a preset on a Non-NASA unit.
+                // The next Cmd20 shows the preset the unit really has again.
+                LOGW("Presets are read-only on Non-NASA units: the unit keeps its own preset, set it with the remote");
             }
 
             if (request.swing_mode)
-            {
-                NonNasaWindDirection wind_dir = swingmode_to_wind_direction(request.swing_mode.value());
-                req.wind_direction = wind_dir;
-            }
-
-            // Add to the queue with the current time
-            NonNasaRequestQueueItem reqItem = NonNasaRequestQueueItem();
-            reqItem.request = req;
-            reqItem.time = millis();
-            reqItem.time_sent = 0;
-            reqItem.retry_count = 0;
-            reqItem.resend_count = 0;
-
-            // Safety check the length of the queue (in case something is spamming control
-            // requests we don't want the queue to get too large).
-            if (nonnasa_requests.size() < 10)
-            {
-                nonnasa_requests.push_back(reqItem);
-            }
+                queued.swing_mode = request.swing_mode;
         }
 
         Mode nonnasa_mode_to_mode(NonNasaMode value)
@@ -730,6 +969,8 @@ namespace esphome
                 return FanMode::Mid;
             case NonNasaFanspeed::Low:
                 return FanMode::Low;
+            case NonNasaFanspeed::Turbo:
+                return FanMode::Turbo;
             default:
             case NonNasaFanspeed::Auto:
                 return FanMode::Auto;
@@ -749,6 +990,7 @@ namespace esphome
                 if (item.time_sent == 0)
                 {
                     item.time_sent = now;
+                    remember_sent_payload(item.request.dst, request_payload(item.request), now);
                     target->publish_data(0, item.request.encode());
                 }
             }
@@ -822,13 +1064,13 @@ namespace esphome
                         log_should_print(log_dedup_key(nonpacket_.src, "nonnasa", 0x0020), (double)sig, 0.0, 0))
                     {
 
-                        LOGI("Cmd20 received: src=%s, wind_direction=%d, target_temp=%d, power=%d, mode=%d, fanspeed=%d",
-                             nonpacket_.src.c_str(),
-                             (uint8_t)nonpacket_.command20.wind_direction,
-                             nonpacket_.command20.target_temp,
-                             nonpacket_.command20.power,
-                             (uint8_t)nonpacket_.command20.mode,
-                             (uint8_t)nonpacket_.command20.fanspeed);
+                        LOGI("Cmd20 received: src=%s, wind_direction=%u, target_temp=%s, power=%u, mode=%u, fanspeed=%u",
+                            nonpacket_.src.c_str(),
+                            static_cast<unsigned>(nonpacket_.command20.wind_direction),
+                            nonpacket_.command20.target_temp.to_string().c_str(),
+                            static_cast<unsigned>(nonpacket_.command20.power),
+                            static_cast<unsigned>(nonpacket_.command20.mode),
+                            static_cast<unsigned>(nonpacket_.command20.fanspeed));
                     }
                 }
 
@@ -836,18 +1078,32 @@ namespace esphome
                 nonnasa_requests.remove_if([&](const NonNasaRequestQueueItem &item)
                                            { return item.time_sent > 0 &&
                                                     nonpacket_.src == item.request.dst &&
-                                                    item.request.target_temp.unit == nonpacket_.command20.target_temp.unit &&
-                                                    item.request.target_temp.temperature == nonpacket_.command20.target_temp.temperature &&
-                                                    item.request.fanspeed == nonpacket_.command20.fanspeed &&
-                                                    item.request.mode == nonpacket_.command20.mode &&
-                                                    item.request.power == nonpacket_.command20.power &&
-                                                    item.request.wind_direction == nonpacket_.command20.wind_direction; });
+                                                    request_matches_command20(item.request, nonpacket_.command20); });
                 size_t after_size = nonnasa_requests.size();
                 if (before_size != after_size)
                 {
                     LOGD("Cmd20: Removed %zu matching request(s) for %s (backup ack)",
                          before_size - after_size, nonpacket_.src.c_str());
                 }
+
+                // Note which fields Cmd20 is up to date for since the last acknowledged request. Once the
+                // unit reports the whole request (or every field has changed), Cmd20 is the base again.
+                auto acknowledged = acknowledged_requests_.find(nonpacket_.src);
+                if (acknowledged != acknowledged_requests_.end())
+                {
+                    NonNasaAcknowledgedRequest &ack = acknowledged->second;
+                    if (ack.has_status_at_ack)
+                        ack.cmd20_fields |= command20_changed_fields(ack.status_at_ack, nonpacket_.command20);
+                    else
+                        ack.cmd20_fields |= request_matching_fields(ack.request, nonpacket_.command20);
+
+                    if (ack.cmd20_fields == CONTROL_FIELD_ALL ||
+                        request_matches_command20(ack.request, nonpacket_.command20))
+                    {
+                        acknowledged_requests_.erase(acknowledged);
+                    }
+                }
+                latest_command20s_[nonpacket_.src] = nonpacket_.command20;
 
                 // If a state update comes through after a control message has been sent, but before it
                 // has been acknowledged, it should be ignored. This prevents the UI status bouncing
@@ -866,10 +1122,12 @@ namespace esphome
                 // These are sensor readings and should always be published, regardless of pending control messages
                 // Compare to CmdC0 and Cmd8D handlers which explicitly do not check for pending control messages
                 // Cast to int8_t first to preserve sign (uint8_t wraps negative values), then to float
-                float pipe_in_temp = nonpacket_.command20.pipe_in.to_celsius();
-                float pipe_out_temp = nonpacket_.command20.pipe_out.to_celsius();
-                target->set_indoor_eva_in_temperature(nonpacket_.src, pipe_in_temp);
-                target->set_indoor_eva_out_temperature(nonpacket_.src, pipe_out_temp);
+                // Units that send Cmd2F report these temperatures there with a finer resolution
+                const uint32_t cmd20_now = millis();
+                if (!cmd2f_fresh(nonpacket_.src, CMD2F_PIPE_IN, cmd20_now))
+                    target->set_indoor_eva_in_temperature(nonpacket_.src, nonpacket_.command20.pipe_in.to_celsius());
+                if (!cmd2f_fresh(nonpacket_.src, CMD2F_PIPE_OUT, cmd20_now))
+                    target->set_indoor_eva_out_temperature(nonpacket_.src, nonpacket_.command20.pipe_out.to_celsius());
 
                 if (!pending_control_message)
                 {
@@ -879,7 +1137,8 @@ namespace esphome
                     target->set_water_outlet_target(nonpacket_.src, false);
                     // TODO
                     target->set_target_water_temperature(nonpacket_.src, false);
-                    target->set_room_temperature(nonpacket_.src, nonpacket_.command20.room_temp.to_celsius());
+                    if (!cmd2f_fresh(nonpacket_.src, CMD2F_ROOM, cmd20_now))
+                        target->set_room_temperature(nonpacket_.src, nonpacket_.command20.room_temp.to_celsius());
                     target->set_power(nonpacket_.src, nonpacket_.command20.power);
                     // TODO
                     target->set_water_heater_power(nonpacket_.src, false);
@@ -887,8 +1146,14 @@ namespace esphome
                     // TODO
                     target->set_water_heater_mode(nonpacket_.src, nonnasa_water_heater_mode_to_mode(-0));
                     target->set_fanmode(nonpacket_.src, nonnasa_fanspeed_to_fanmode(nonpacket_.command20.fanspeed));
-                    // TODO
-                    target->set_altmode(nonpacket_.src, 0);
+                    // The preset is not part of Cmd20, it comes with Cmd23. Repeat the last report
+                    // while it is fresh (unsigned difference: safe across the millis() wraparound).
+                    {
+                        auto seen = last_reported_presets_.find(nonpacket_.src);
+                        const bool fresh = seen != last_reported_presets_.end() &&
+                                           (uint32_t)(millis() - seen->second.at) < CMD23_TIMEOUT_MS;
+                        target->set_reported_preset(nonpacket_.src, fresh ? seen->second.preset : ReportedPreset::None);
+                    }
                     // Cmd20 swing decode: converting wind_direction to vertical/horizontal booleans
                     target->set_swing_horizontal(nonpacket_.src,
                                                  (nonpacket_.command20.wind_direction == NonNasaWindDirection::Horizontal) ||
@@ -897,6 +1162,51 @@ namespace esphome
                                                (nonpacket_.command20.wind_direction == NonNasaWindDirection::Vertical) ||
                                                    (nonpacket_.command20.wind_direction == NonNasaWindDirection::FourWay));
                 }
+            }
+            else if (nonpacket_.cmd == NonNasaCommand::Cmd2F)
+            {
+                // Cmd2F comes from an indoor unit and repeats the temperatures of Cmd20 in 0.1 degrees.
+                // Sensor readings, published regardless of pending control messages. A value outside
+                // the valid range is skipped; Cmd20 takes that value over once the last valid one is
+                // older than the timeout.
+                const uint32_t now = millis();
+                Cmd2FSeen &seen = cmd2f_seen_[nonpacket_.src];
+                if (cmd2f_valid(nonpacket_.command2F.room_temp))
+                {
+                    seen.at[CMD2F_ROOM] = now;
+                    seen.seen[CMD2F_ROOM] = true;
+                    target->set_room_temperature(nonpacket_.src, nonpacket_.command2F.room_temp);
+                }
+                if (cmd2f_valid(nonpacket_.command2F.pipe_in))
+                {
+                    seen.at[CMD2F_PIPE_IN] = now;
+                    seen.seen[CMD2F_PIPE_IN] = true;
+                    target->set_indoor_eva_in_temperature(nonpacket_.src, nonpacket_.command2F.pipe_in);
+                }
+                if (cmd2f_valid(nonpacket_.command2F.pipe_out))
+                {
+                    seen.at[CMD2F_PIPE_OUT] = now;
+                    seen.seen[CMD2F_PIPE_OUT] = true;
+                    target->set_indoor_eva_out_temperature(nonpacket_.src, nonpacket_.command2F.pipe_out);
+                }
+            }
+            else if (nonpacket_.cmd == NonNasaCommand::Cmd23)
+            {
+                // Cmd23 comes from an indoor unit and tells which option is active. Read only: no
+                // control message is known that sets these options. Only one preset can be shown,
+                // WindFree wins over Quiet, Quiet over Fast. The target maps the preset to the value
+                // configured for it.
+                ReportedPreset preset = ReportedPreset::None;
+                if (nonpacket_.command23.windfree)
+                    preset = ReportedPreset::WindFree;
+                else if (nonpacket_.command23.quiet)
+                    preset = ReportedPreset::Quiet;
+                else if (nonpacket_.command23.fast)
+                    preset = ReportedPreset::Fast;
+                ReportedPresetSeen &seen = last_reported_presets_[nonpacket_.src];
+                seen.preset = preset;
+                seen.at = millis();
+                target->set_reported_preset(nonpacket_.src, preset);
             }
             else if (nonpacket_.cmd == NonNasaCommand::CmdC0)
             {
@@ -946,6 +1256,12 @@ namespace esphome
                     LOGW("s:%s d:%s CmdF0 outdoor_unit_error_code %d", nonpacket_.src.c_str(), nonpacket_.dst.c_str(), error_code);
                 }
                 target->set_error_code(nonpacket_.src, error_code);
+
+                target->set_custom_sensor(nonpacket_.src, 0xF005, (float)nonpacket_.commandF0.inverter_order_frequency_hz);
+                target->set_custom_sensor(nonpacket_.src, 0xF006, (float)nonpacket_.commandF0.inverter_target_frequency_hz);
+                target->set_custom_sensor(nonpacket_.src, 0xF007, (float)nonpacket_.commandF0.inverter_current_frequency_hz);
+                target->set_custom_sensor(nonpacket_.src, 0xF004, nonpacket_.commandF0.outdoor_unit_defrost_control ? 1.0f : 0.0f);
+                target->set_custom_sensor(nonpacket_.src, 0xF008, (float)nonpacket_.commandF0.outdoor_unit_bldc_fan);
             }
             else if (nonpacket_.cmd == NonNasaCommand::CmdC6)
             {
@@ -983,10 +1299,60 @@ namespace esphome
             {
                 // We have received a control_acknowledgement message. This message will come from an
                 // indoor unit in reply to a control message from us, allowing us to confirm the control
-                // message was successfully sent. The data portion contains the same data we sent (however
-                // we can just assume it's for any sent packet, rather than comparing).
-                nonnasa_requests.remove_if([&](const NonNasaRequestQueueItem &item)
-                                           { return item.time_sent > 0 && nonpacket_.src == item.request.dst; });
+                // message was successfully sent. The data portion echoes the data we sent:
+                //  - matches the request awaiting acknowledgement: it's acknowledged
+                //  - matches an earlier message we sent: a delayed or duplicate acknowledgement for that
+                //    message, so it must not remove the current request
+                //  - matches nothing we sent: the unit doesn't echo, so accept it for the request awaiting
+                //    acknowledgement (as before)
+                const uint32_t now = millis();
+                NonNasaControlPayload payload{};
+                const bool has_payload = nonpacket_.commandRaw.length >= payload.size();
+                if (has_payload)
+                    std::copy(nonpacket_.commandRaw.data, nonpacket_.commandRaw.data + payload.size(), payload.begin());
+
+                auto acknowledged_item = nonnasa_requests.end();
+                for (auto it = nonnasa_requests.begin(); it != nonnasa_requests.end(); ++it)
+                {
+                    if (it->time_sent > 0 && nonpacket_.src == it->request.dst &&
+                        has_payload && request_payload(it->request) == payload)
+                    {
+                        acknowledged_item = it;
+                        break;
+                    }
+                }
+
+                if (acknowledged_item == nonnasa_requests.end())
+                {
+                    if (has_payload && recently_sent(nonpacket_.src, payload, now))
+                    {
+                        LOGD("Cmd54: Ignoring acknowledgement for an earlier control message to %s", nonpacket_.src.c_str());
+                    }
+                    else
+                    {
+                        for (auto it = nonnasa_requests.begin(); it != nonnasa_requests.end(); ++it)
+                        {
+                            if (it->time_sent > 0 && nonpacket_.src == it->request.dst)
+                            {
+                                acknowledged_item = it;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (acknowledged_item != nonnasa_requests.end())
+                {
+                    NonNasaAcknowledgedRequest &acknowledged = acknowledged_requests_[acknowledged_item->request.dst];
+                    acknowledged.request = acknowledged_item->request;
+                    acknowledged.time = now;
+                    acknowledged.cmd20_fields = 0;
+                    auto latest = latest_command20s_.find(acknowledged_item->request.dst);
+                    acknowledged.has_status_at_ack = latest != latest_command20s_.end();
+                    if (acknowledged.has_status_at_ack)
+                        acknowledged.status_at_ack = latest->second;
+                    nonnasa_requests.erase(acknowledged_item);
+                }
             }
             else if (nonpacket_.src == "c8" && nonpacket_.dst == "ad" && (nonpacket_.commandRaw.data[0] & 1) == 1)
             {
@@ -1012,14 +1378,107 @@ namespace esphome
 
         void NonNasaProtocol::protocol_update(MessageTarget *target)
         {
-            // non-blocking keepalive send (scheduled from broadcast request)
+            // Convert pending requests into B0 control frames for the next request_control poll.
+            // B0 frames always carry the complete state, so build on the request already queued for
+            // this address if there is one (sent or not), rather than the last Cmd20, which lags
+            // behind commands that are still in flight.
+            for (const auto &pair : outgoing_queue_)
+            {
+                const std::string &address = pair.first;
+                const ProtocolRequest &request = pair.second;
+
+                if (!request.mode && !request.power && !request.target_temp && !request.fan_mode && !request.swing_mode)
+                    continue;
+
+                NonNasaRequestQueueItem *pending = nullptr;
+                for (auto &item : nonnasa_requests)
+                {
+                    if (item.request.dst == address)
+                        pending = &item;
+                }
+
+                NonNasaRequest req;
+                auto acknowledged = acknowledged_requests_.find(address);
+                if (pending != nullptr)
+                    req = pending->request;
+                else if (acknowledged != acknowledged_requests_.end() &&
+                         millis() - acknowledged->second.time < ACKNOWLEDGED_REQUEST_TIMEOUT_MS)
+                {
+                    req = acknowledged->second.request;
+                    auto latest = latest_command20s_.find(address);
+                    const uint8_t cmd20_fields = acknowledged->second.cmd20_fields;
+                    if (latest != latest_command20s_.end() && cmd20_fields != 0)
+                    {
+                        const NonNasaCommand20 &status = latest->second;
+                        if (cmd20_fields & CONTROL_FIELD_TARGET_TEMP)
+                            req.target_temp = status.target_temp;
+                        if (cmd20_fields & CONTROL_FIELD_FANSPEED)
+                            req.fanspeed = status.fanspeed;
+                        if (cmd20_fields & CONTROL_FIELD_MODE)
+                            req.mode = status.mode;
+                        if (cmd20_fields & CONTROL_FIELD_POWER)
+                            req.power = status.power;
+                        if (cmd20_fields & CONTROL_FIELD_WIND_DIRECTION)
+                            req.wind_direction = status.wind_direction;
+                    }
+                }
+                else
+                    req = NonNasaRequest::create(address);
+
+                if (request.mode)
+                    req.mode = mode_to_nonnasa_mode(request.mode.value());
+
+                if (request.power)
+                    req.power = request.power.value();
+
+                if (request.target_temp)
+                    req.target_temp.set_from_celsius(request.target_temp.value());
+
+                if (request.fan_mode)
+                    req.fanspeed = fanmode_to_nonnasa_fanspeed(request.fan_mode.value());
+
+                if (request.swing_mode)
+                    req.wind_direction = swingmode_to_wind_direction(request.swing_mode.value());
+
+                if (pending != nullptr)
+                {
+                    // Replace the pending request with the merged state and (re)send it
+                    pending->request = req;
+                    pending->time = millis();
+                    pending->time_sent = 0;
+                    pending->resend_count = 0;
+                    continue;
+                }
+
+                // Add to the queue with the current time
+                NonNasaRequestQueueItem reqItem = NonNasaRequestQueueItem();
+                reqItem.request = req;
+                reqItem.time = millis();
+                reqItem.time_sent = 0;
+                reqItem.retry_count = 0;
+                reqItem.resend_count = 0;
+
+                // Safety check the length of the queue (in case something is spamming control
+                // requests we don't want the queue to get too large).
+                if (nonnasa_requests.size() < 10)
+                {
+                    nonnasa_requests.push_back(reqItem);
+                }
+            }
+            outgoing_queue_.clear();
+
+            // non-blocking keepalive send (scheduled from broadcast request).
+            // Uses try_send_register_controller() to enforce the shared 10-second rate limit
+            // so the keepalive cannot fire back-to-back with an initial registration or wake-up send.
             if (non_nasa_keepalive && pending_keepalive_)
             {
                 const uint32_t now = millis();
                 if ((int32_t)(now - pending_keepalive_due_ms_) >= 0)
                 {
-                    send_register_controller(target);
-                    last_keepalive_sent_ms_ = now;
+                    if (try_send_register_controller(target))
+                    {
+                        last_keepalive_sent_ms_ = now;
+                    }
                     pending_keepalive_ = false;
                 }
             }
@@ -1044,10 +1503,11 @@ namespace esphome
             }
 
             // If we're not currently registered, keep sending a registration request until it has
-            // been confirmed by the outdoor unit.
+            // been confirmed by the outdoor unit. Uses try_send_register_controller() to enforce
+            // the shared 10-second rate limit so this path cannot spam the bus.
             if (!controller_registered)
             {
-                send_register_controller(target);
+                try_send_register_controller(target);
             }
 
             // If we have *any* messages in the queue for longer than 15s, assume failure and
@@ -1070,7 +1530,8 @@ namespace esphome
 
             // If we have any *unsent* messages in the queue for over 1000ms, it likely means the indoor
             // and/or outdoor unit has gone to sleep due to inactivity. Send a registration request to
-            // wake the unit up.
+            // wake the unit up. Uses try_send_register_controller() to enforce the shared 10-second
+            // rate limit, preventing this path from spamming the bus when a command is pending.
             for (auto &item : nonnasa_requests)
             {
                 if (item.time_sent == 0 && now - item.time > 1000 && item.resend_count == 0 && item.retry_count == 0)
@@ -1079,7 +1540,7 @@ namespace esphome
                     indoor_unit_awake = false;
                     item.retry_count++;
                     LOGD("Device is likely sleeping, waking...");
-                    send_register_controller(target);
+                    try_send_register_controller(target);
                     break;
                 }
             }
