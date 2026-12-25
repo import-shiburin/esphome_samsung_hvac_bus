@@ -56,18 +56,13 @@
         };
       });
 
-      # `nix flake check` compiles AND runs the NASA host protocol suite in a sandbox.
+      # `nix flake check` compiles AND runs the NASA and Non-NASA host protocol suites in a sandbox.
       checks = forAllSystems ({ pkgs, ... }: {
         nasa = mkTest pkgs "nasa" "test/main_test_nasa.cpp";
+        non-nasa = mkTest pkgs "non-nasa" "test/main_test_non_nasa.cpp";
       });
 
       # Build a suite on demand: nix build .#test-nasa
-      #
-      # NOTE: `test-non-nasa` currently FAILS TO COMPILE due to pre-existing drift
-      # between test/main_test_non_nasa.cpp and NonNasaRequest (the test treats
-      # wind_direction as optional<>, the code declares it as a plain enum). This is
-      # unrelated to the broadcast-ACK change, so it is intentionally NOT part of
-      # `checks` (which must stay green). Fix the test/code mismatch to re-enable it.
       packages = forAllSystems ({ pkgs, ... }: {
         test-nasa = mkTest pkgs "nasa" "test/main_test_nasa.cpp";
         test-non-nasa = mkTest pkgs "non-nasa" "test/main_test_non_nasa.cpp";
